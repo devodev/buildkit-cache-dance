@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { getCacheMap, getTargetPath, getMountArgsString, parseOpts, getUID, getGID } from '../src/opts.js'
+import { getCacheMap, getTargetPath, getMountArgsString, parseOpts, getUID, getGID, toCacheEntries } from '../src/opts.js'
 import { promises as fs } from 'fs'
 
 test('parseOpts with no arguments', () => {
@@ -245,6 +245,26 @@ test('getCacheMap with invalid JSON', async() => {
     await expect(getCacheMap(opts)).rejects.toThrowError()
 })
 
+test('toCacheEntries sorts source paths and assigns deterministic names', () => {
+    const entries = toCacheEntries({
+        zebra: '/tmp/zebra',
+        alpha: '/tmp/alpha',
+    })
+
+    expect(entries).toEqual([
+        {
+            name: 'cache0',
+            sourcePath: 'alpha',
+            cacheOptions: '/tmp/alpha',
+        },
+        {
+            name: 'cache1',
+            sourcePath: 'zebra',
+            cacheOptions: '/tmp/zebra',
+        },
+    ])
+})
+
 test('getTargetPath with string', () => {
     const cacheOptions = 'targetPath'
     const targetPath = getTargetPath(cacheOptions)
@@ -272,6 +292,17 @@ test('getMountArgsString with object', () => {
     const cacheOptions = { target: 'targetPath', shared: true, id: 1 }
     const mountString = getMountArgsString(cacheOptions)
     expect(mountString).toBe('type=cache,target=targetPath,shared=true,id=1')
+})
+
+test('getMountArgsString with object target override', () => {
+    const cacheOptions = { target: 'targetPath', shared: true, id: 1 }
+    const mountString = getMountArgsString(cacheOptions, 'otherTarget')
+    expect(mountString).toBe('type=cache,target=otherTarget,shared=true,id=1')
+})
+
+test('getMountArgsString target override requires explicit cache id', () => {
+    expect(() => getMountArgsString('targetPath', 'otherTarget')).toThrowError()
+    expect(() => getMountArgsString({ target: 'targetPath' }, 'otherTarget')).toThrowError()
 })
 
 test('getUID with string', () => {

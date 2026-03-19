@@ -1,63 +1,130 @@
 import { promises as fs } from "fs";
-import path from 'path';
-import { CacheOptions, Opts, getCacheMap, getMountArgsString, getTargetPath, getUID, getGID, getBuilder } from './opts.js';
-import { run } from './run.js';
-import { notice } from '@actions/core/lib/core.js';
+import path from "path";
+import {
+    CacheEntry,
+    Opts,
+    getMountArgsString,
+    getTargetPath,
+    getUID,
+    getGID,
+    getBuilder,
+    getCacheEntries,
+    hasCacheId,
+} from "./opts.js";
+import { formatRun, shellQuote } from "./format.js";
+import { run } from "./run.js";
+import { timed } from "./timing.js";
 
-async function injectCache(cacheSource: string, cacheOptions: CacheOptions, scratchDir: string, containerImage: string, builder: string) {
+export function renderInjectDancefile(
+    containerImage: string,
+    entries: CacheEntry[],
+): string {
+    const runLines = [
+        ...entries.flatMap((entry) => [
+            `--mount=${getDanceMountArgsString(entry)}`,
+            `--mount=type=bind,from=${entry.name},source=.,target=/var/dance-src/${entry.name},ro`,
+        ]),
+        "set -eu;",
+        'dance_cp() { start=$(date +%s); cp -p -R "$1/." "$2" || true; end=$(date +%s); echo "[timing] inject cp $3: $((end-start))s"; };',
+        ...entries.flatMap((entry) => {
+            const targetPath = getDanceTargetPath(entry);
+            const targetPathQuoted = shellQuote(targetPath);
+            const commands = [
+                `mkdir -p ${targetPathQuoted};`,
+                `dance_cp ${shellQuote(`/var/dance-src/${entry.name}`)} ${targetPathQuoted} ${shellQuote(entry.name)};`,
+            ];
+
+            // If UID OR GID are set, then add chown to restore files ownership.
+            const uid = getUID(entry.cacheOptions);
+            const gid = getGID(entry.cacheOptions);
+            if (uid !== "" || gid !== "") {
+                commands.push(`chown -R ${uid}:${gid} ${targetPathQuoted};`);
+            }
+
+            return commands;
+        }),
+    ];
+
+    return `
+FROM ${containerImage}
+COPY buildstamp buildstamp
+RUN \\
+${formatRun(runLines)}
+`;
+}
+
+function getDanceTargetPath(entry: CacheEntry): string {
+    return hasCacheId(entry.cacheOptions)
+        ? `/var/dance-mount/${entry.name}`
+        : getTargetPath(entry.cacheOptions);
+}
+
+function getDanceMountArgsString(entry: CacheEntry): string {
+    const targetPath = getDanceTargetPath(entry);
+    return hasCacheId(entry.cacheOptions)
+        ? getMountArgsString(entry.cacheOptions, targetPath)
+        : getMountArgsString(entry.cacheOptions);
+}
+
+async function injectCachesOnce(
+    entries: CacheEntry[],
+    scratchDir: string,
+    containerImage: string,
+    builder: string,
+) {
     // Clean Scratch Directory
     await fs.rm(scratchDir, { recursive: true, force: true });
     await fs.mkdir(scratchDir, { recursive: true });
 
     // Prepare Cache Source Directory
-    await fs.mkdir(cacheSource, { recursive: true });
+    for (const entry of entries) {
+        await fs.mkdir(entry.sourcePath, { recursive: true });
+    }
 
     // Prepare Timestamp for Layer Cache Busting
-    const date = new Date().toISOString();
-    await fs.writeFile(path.join(cacheSource, 'buildstamp'), date);
-
-    const targetPath = getTargetPath(cacheOptions);
-    const mountArgs = getMountArgsString(cacheOptions);
-
-    // If UID OR GID are set, then add chown to restore files ownership.
-    let ownershipCommand = "";
-    const uid = getUID(cacheOptions);
-    const gid = getGID(cacheOptions);
-    if (uid !== "" || gid !== "") {
-        ownershipCommand = `&& chown -R ${uid}:${gid} ${targetPath}`
-    }
+    await fs.writeFile(
+        path.join(scratchDir, "buildstamp"),
+        new Date().toISOString(),
+    );
 
     // Prepare Dancefile to Access Caches
-    const dancefileContent = `
-FROM ${containerImage}
-COPY buildstamp buildstamp
-RUN --mount=${mountArgs} \
-    --mount=type=bind,source=.,target=/var/dance-cache \
-    cp -p -R /var/dance-cache/. ${targetPath} ${ownershipCommand} || true
-`;
-    await fs.writeFile(path.join(scratchDir, 'Dancefile.inject'), dancefileContent);
+    const dancefileContent = renderInjectDancefile(containerImage, entries);
+    await fs.writeFile(
+        path.join(scratchDir, "Dancefile.inject"),
+        dancefileContent,
+    );
     console.log(dancefileContent);
 
-    // Inject Data into Docker Cache
-    await run('docker', ['buildx', 'build', ...(builder ? ['--builder', builder] : []), '-f', path.join(scratchDir, 'Dancefile.inject'), '--tag', 'dance:inject', cacheSource]);    
-    // Clean Directories
-    try {
-        await fs.rm(cacheSource, { recursive: true, force: true });
-    } catch (err) {
-        // Ignore Cleaning Errors
-        notice(`Error while cleaning cache source directory: ${err}. Ignoring...`);
-    }
+    const buildContextArgs = entries.flatMap((entry) => [
+        "--build-context",
+        `${entry.name}=${path.resolve(entry.sourcePath)}`,
+    ]);
+    await timed("inject buildx build", () =>
+        run("docker", [
+            "buildx",
+            "build",
+            ...(builder ? ["--builder", builder] : []),
+            ...buildContextArgs,
+            "-f",
+            path.join(scratchDir, "Dancefile.inject"),
+            "--tag",
+            "dance:inject",
+            scratchDir,
+        ]),
+    );
 }
 
-
 export async function injectCaches(opts: Opts) {
-    const cacheMap = await getCacheMap(opts);
-    const scratchDir = opts['scratch-dir'];
-    const containerImage = opts['utility-image'];
-
-    const builder = getBuilder(opts);
-    // Inject Caches for each source-target pair
-    for (const [cacheSource, cacheOptions] of Object.entries(cacheMap)) {
-        await injectCache(cacheSource, cacheOptions, scratchDir, containerImage, builder);
+    const entries = await getCacheEntries(opts);
+    if (entries.length === 0) {
+        console.log("No cache entries found. Skipping injection step...");
+        return;
     }
+
+    const scratchDir = opts["scratch-dir"];
+    const containerImage = opts["utility-image"];
+    const builder = getBuilder(opts);
+
+    console.log(`[cache-dance] injecting ${entries.length} cache entries`);
+    await injectCachesOnce(entries, scratchDir, containerImage, builder);
 }

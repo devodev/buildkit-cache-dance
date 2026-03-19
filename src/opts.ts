@@ -74,6 +74,11 @@ export type ToStringable = {
 }
 export type CacheOptions = TargetPath | { target: TargetPath } & Record<string, ToStringable>
 export type CacheMap = Record<SourcePath, CacheOptions>
+export type CacheEntry = {
+  name: string
+  sourcePath: SourcePath
+  cacheOptions: CacheOptions
+}
 
 async function getCacheMapFromDockerfile(dockerfilePath: string, bindRoot: string | null): Promise<CacheMap> {
   const dockerfileContent = await fs.readFile(dockerfilePath, "utf-8");
@@ -126,6 +131,20 @@ export async function getCacheMap(opts: Opts): Promise<CacheMap> {
   }
 }
 
+export function toCacheEntries(cacheMap: CacheMap): CacheEntry[] {
+  return Object.entries(cacheMap)
+    .sort(([leftSourcePath], [rightSourcePath]) => leftSourcePath.localeCompare(rightSourcePath))
+    .map(([sourcePath, cacheOptions], index) => ({
+      name: `cache${index}`,
+      sourcePath,
+      cacheOptions,
+    }));
+}
+
+export async function getCacheEntries(opts: Opts): Promise<CacheEntry[]> {
+  return toCacheEntries(await getCacheMap(opts));
+}
+
 export function getTargetPath(cacheOptions: CacheOptions): TargetPath {
   if (typeof cacheOptions === "string") {
     // only the target path is provided
@@ -168,17 +187,28 @@ export function getGID(cacheOptions: CacheOptions): string {
   }
 }
 
+export function hasCacheId(cacheOptions: CacheOptions): boolean {
+  return typeof cacheOptions !== "string" && "id" in cacheOptions && cacheOptions.id !== undefined;
+}
+
 /**
  * Convert a cache options to a string that is passed to --mount=
  * @param CacheOptions The cache options to convert to a string
  */
-export function getMountArgsString(cacheOptions: CacheOptions): string {
+export function getMountArgsString(cacheOptions: CacheOptions, targetOverride?: string): string {
   if (typeof cacheOptions === "string") {
+    if (targetOverride !== undefined) {
+      throw new Error("targetOverride requires an explicit cache id");
+    }
     // only the target path is provided
     return `type=cache,target=${cacheOptions}`;
   } else {
+    if (targetOverride !== undefined && !hasCacheId(cacheOptions)) {
+      throw new Error("targetOverride requires an explicit cache id");
+    }
     // other options are provided
-    const otherOptions = Object.entries(cacheOptions).map(([key, value]) => `${key}=${value}`).join(",");
+    const mountOptions = targetOverride === undefined ? cacheOptions : { ...cacheOptions, target: targetOverride };
+    const otherOptions = Object.entries(mountOptions).map(([key, value]) => `${key}=${value}`).join(",");
     return `type=cache,${otherOptions}`;
   }
 }
